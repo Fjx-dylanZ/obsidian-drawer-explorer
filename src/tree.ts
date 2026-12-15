@@ -4,6 +4,8 @@ import { FILTER_RESULT_CAP } from "./utils";
 export interface Row {
 	file: TAbstractFile;
 	depth: number;
+	/** The `../` row: `file` is the parent folder, which file actions must never target. */
+	isParent?: boolean;
 }
 
 const FILE_ICONS: Record<string, string> = {
@@ -45,6 +47,12 @@ export function buildTreeRows(root: TFolder, expanded: ReadonlySet<string>): Row
 	};
 	walk(root, 0);
 	return rows;
+}
+
+/** One folder's direct children, led by a `../` row unless it is the vault root. */
+export function buildFolderRows(folder: TFolder): Row[] {
+	const rows = buildTreeRows(folder, new Set());
+	return folder.parent ? [{ file: folder.parent, depth: 0, isParent: true }, ...rows] : rows;
 }
 
 export interface NameOrPathMatch {
