@@ -1,6 +1,6 @@
 import { App, Component, Notice, TAbstractFile, TFile, TFolder, prepareFuzzySearch, setIcon } from "obsidian";
 import type DrawerExplorerPlugin from "./main";
-import { NameOrPathMatch, Row, buildFilterRows, buildTreeRows, compareNameOrPathMatches, fileIcon, matchNameOrPath } from "./tree";
+import { NameOrPathMatch, Row, buildFilterRows, buildFolderRows, buildTreeRows, compareNameOrPathMatches, fileIcon, matchNameOrPath } from "./tree";
 import { Clip, createEntry, pasteInto, renameWithin, trashPaths } from "./vault-ops";
 import { PreviewRegistry } from "./preview/registry";
 import { renderFolderSummary } from "./preview/builtins";
@@ -61,6 +61,7 @@ export class Drawer {
 
 	private backdropEl!: HTMLElement;
 	private drawerEl!: HTMLElement;
+	private titleEl!: HTMLElement;
 	private modeChipEl!: HTMLElement;
 	private filesLensEl!: HTMLButtonElement;
 	private tagsLensEl!: HTMLButtonElement;
@@ -82,6 +83,8 @@ export class Drawer {
 	private mode: Mode = "normal";
 	private lens: Lens = "files";
 	private expanded = new Set<string>();
+	/** Folder shown by "Browse one folder at a time"; "" is the vault root. */
+	private cwdPath = "";
 	private marked = new Set<string>();
 	private visualAnchorPath: string | null = null;
 	private visualBaseMarked: Set<string> | null = null;
@@ -223,7 +226,7 @@ export class Drawer {
 
 	private buildHeader() {
 		const header = this.drawerEl.createDiv({ cls: "drawer-explorer-header" });
-		header.createSpan({ cls: "drawer-explorer-title", text: this.app.vault.getName() });
+		this.titleEl = header.createSpan({ cls: "drawer-explorer-title", text: this.app.vault.getName() });
 		const lensesEl = header.createDiv({ cls: "drawer-explorer-lenses", attr: { role: "tablist" } });
 		this.filesLensEl = lensesEl.createEl("button", {
 			cls: "drawer-explorer-lens",
@@ -392,9 +395,41 @@ export class Drawer {
 
 	private targetFolder(): TFolder {
 		const row = this.selectedRow();
-		if (!row) return this.app.vault.getRoot();
+		const fallback = this.folderNavigation() ? this.currentFolder() : this.app.vault.getRoot();
+		if (!row || row.isParent) return fallback;
 		if (row.file instanceof TFolder) return row.file;
-		return row.file.parent ?? this.app.vault.getRoot();
+		return row.file.parent ?? fallback;
+	}
+
+	private folderNavigation(): boolean {
+		return this.plugin.settings.folderNavigation;
+	}
+
+	/** Falls back to the nearest surviving ancestor when the folder was renamed or deleted meanwhile. */
+	private currentFolder(): TFolder {
+		let path = this.cwdPath;
+		while (path) {
+			const file = this.app.vault.getAbstractFileByPath(path);
+			if (file instanceof TFolder) return file;
+			path = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+		}
+		return this.app.vault.getRoot();
+	}
+
+	private enterFolder(folder: TFolder) {
+		this.cwdPath = folder.isRoot() ? "" : folder.path;
+		this.buildRows();
+		// Land on the first entry, not on ../, so a second Enter goes deeper instead of back.
+		this.sel = this.rows[0]?.isParent && this.rows.length > 1 ? 1 : 0;
+		this.render();
+	}
+
+	/** Go up one folder, with the cursor on the folder just left. */
+	private leaveFolder() {
+		const folder = this.currentFolder();
+		if (!folder.parent) return;
+		this.cwdPath = folder.parent.isRoot() ? "" : folder.parent.path;
+		this.focusPath(folder.path);
 	}
 
 
@@ -413,7 +448,9 @@ export class Drawer {
 		if (!range) return;
 		this.marked.clear();
 		for (const path of this.visualBaseMarked ?? []) this.marked.add(path);
-		for (let i = range.start; i <= range.end; i++) this.marked.add(this.rows[i].file.path);
+		for (let i = range.start; i <= range.end; i++) {
+			if (!this.rows[i].isParent) this.marked.add(this.rows[i].file.path);
+		}
 	}
 
 	/**
@@ -428,7 +465,7 @@ export class Drawer {
 				.filter((file): file is TAbstractFile => file !== null);
 		}
 		const row = this.selectedRow();
-		return row ? [row.file] : [];
+		return row && !row.isParent ? [row.file] : [];
 	}
 
 	private toggleMark(path: string) {
@@ -449,10 +486,14 @@ export class Drawer {
 	private revealActiveFile() {
 		const active = this.app.workspace.getActiveFile();
 		if (!active) return;
-		let folder = active.parent;
-		while (folder && !folder.isRoot()) {
-			this.expanded.add(folder.path);
-			folder = folder.parent;
+		if (this.folderNavigation()) {
+			this.cwdPath = active.parent && !active.parent.isRoot() ? active.parent.path : "";
+		} else {
+			let folder = active.parent;
+			while (folder && !folder.isRoot()) {
+				this.expanded.add(folder.path);
+				folder = folder.parent;
+			}
 		}
 		this.buildRows();
 		const idx = this.rows.findIndex((r) => r.file.path === active.path);
@@ -468,9 +509,10 @@ export class Drawer {
 	}
 
 	private buildRows() {
-		this.rows = this.query.trim()
-			? buildFilterRows(this.app, this.query.trim())
-			: buildTreeRows(this.app.vault.getRoot(), this.expanded);
+		const query = this.query.trim();
+		if (query) this.rows = buildFilterRows(this.app, query);
+		else if (this.folderNavigation()) this.rows = buildFolderRows(this.currentFolder());
+		else this.rows = buildTreeRows(this.app.vault.getRoot(), this.expanded);
 		this.sel = Math.max(0, Math.min(this.sel, this.rows.length - 1));
 	}
 
@@ -672,6 +714,7 @@ export class Drawer {
 	private render() {
 		if (!this.isOpen) return;
 		this.updateLensControls();
+		this.titleEl.setText(this.headerTitle());
 		if (this.lens === "tags") {
 			this.renderTagLens();
 			return;
@@ -874,10 +917,18 @@ export class Drawer {
 		});
 	}
 
+	private headerTitle(): string {
+		const name = this.app.vault.getName();
+		if (this.lens !== "files" || !this.folderNavigation()) return name;
+		const folder = this.currentFolder();
+		return folder.isRoot() ? name : `${name}/${folder.path}`;
+	}
+
 	private renderRow(row: Row, i: number) {
 		const isFolder = row.file instanceof TFolder;
-		const isMarked = this.marked.has(row.file.path);
-		const clipOp = this.clip?.paths.includes(row.file.path) ? this.clip.op : null;
+		const isMarked = !row.isParent && this.marked.has(row.file.path);
+		const clipOp = !row.isParent && this.clip?.paths.includes(row.file.path) ? this.clip.op : null;
+		const folderNav = this.folderNavigation();
 		const rowEl = this.listEl.createDiv({ cls: "drawer-explorer-row" });
 		rowEl.toggleClass("is-selected", i === this.sel);
 		rowEl.toggleClass("is-folder", isFolder);
@@ -886,8 +937,11 @@ export class Drawer {
 		rowEl.style.setProperty("--depth", String(row.depth));
 
 		const inTree = !this.query.trim();
-		if (isFolder && inTree) {
-			const isExpanded = this.expanded.has(row.file.path);
+		if (row.isParent) {
+			rowEl.createSpan({ cls: "drawer-explorer-chevron is-blank" });
+			setIcon(rowEl.createSpan({ cls: "drawer-explorer-icon" }), "corner-left-up");
+		} else if (isFolder && inTree) {
+			const isExpanded = !folderNav && this.expanded.has(row.file.path);
 			const chevronEl = rowEl.createSpan({ cls: "drawer-explorer-chevron" });
 			setIcon(chevronEl, "chevron-right");
 			chevronEl.toggleClass("is-expanded", isExpanded);
@@ -900,11 +954,15 @@ export class Drawer {
 			setIcon(iconEl, row.file instanceof TFile ? fileIcon(row.file) : "folder-closed");
 		}
 
-		const label = !inTree
-			? row.file.path
-			: row.file instanceof TFile && row.file.extension === "md"
-				? row.file.basename
-				: row.file.name;
+		const label = row.isParent
+			? "../"
+			: !inTree
+				? row.file.path
+				: row.file instanceof TFile && row.file.extension === "md"
+					? row.file.basename
+					: folderNav && isFolder
+						? `${row.file.name}/`
+						: row.file.name;
 		rowEl.createSpan({ cls: "drawer-explorer-name", text: label });
 		if (clipOp) rowEl.createSpan({ cls: `drawer-explorer-clip is-${clipOp}`, text: "●" });
 
@@ -912,9 +970,15 @@ export class Drawer {
 			this.preparePointerAction();
 			this.sel = i;
 			if (e.metaKey || e.ctrlKey) {
-				this.toggleMark(row.file.path);
+				if (!row.isParent) this.toggleMark(row.file.path);
 				this.render();
+			} else if (row.isParent) {
+				this.leaveFolder();
 			} else if (row.file instanceof TFolder) {
+				if (folderNav) {
+					this.enterFolder(row.file);
+					return;
+				}
 				this.toggleFolder(row.file);
 				this.render();
 			} else if (row.file instanceof TFile) {
@@ -1156,7 +1220,7 @@ export class Drawer {
 		switch (key) {
 			case " ": {
 				const row = this.selectedRow();
-				if (row) {
+				if (row && !row.isParent) {
 					this.toggleMark(row.file.path);
 					this.render();
 				}
@@ -1568,6 +1632,10 @@ export class Drawer {
 	}
 
 	private collapseOrParent() {
+		if (this.folderNavigation() && !this.query.trim()) {
+			this.leaveFolder();
+			return;
+		}
 		const row = this.selectedRow();
 		if (!row) return;
 		if (row.file instanceof TFolder && this.expanded.has(row.file.path)) {
@@ -1597,8 +1665,12 @@ export class Drawer {
 		if (!row) return;
 		if (row.file instanceof TFolder) {
 			if (this.query.trim()) return;
-			this.toggleFolder(row.file);
-			this.render();
+			if (row.isParent) this.leaveFolder();
+			else if (this.folderNavigation()) this.enterFolder(row.file);
+			else {
+				this.toggleFolder(row.file);
+				this.render();
+			}
 		} else if (row.file instanceof TFile) {
 			void this.openFile(row.file, newTab);
 		}
@@ -1693,7 +1765,7 @@ export class Drawer {
 
 	private promptRename() {
 		const row = this.selectedRow();
-		if (!row) return;
+		if (!row || row.isParent) return;
 		const file = row.file;
 		this.prompt("Rename:", file.name, (value) => {
 			const name = value.trim().replace(/\/+$/, "");

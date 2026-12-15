@@ -58,6 +58,11 @@ opens directly into tags.
 To type a file name right away, turn on **Start in insert mode** in the plugin
 settings. The drawer then opens with the filter focused.
 
+To browse like a file picker instead of a tree, turn on **Browse one folder at
+a time**. `l` / `Enter` on a folder then shows only that folder's contents, and
+the `../` row at the top (or `h`) goes back up to the parent. The header shows
+the folder you are in, and the filter still searches the whole vault.
+
 ## Keys
 
 ### Normal mode (default)
